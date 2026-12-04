@@ -5,10 +5,7 @@
   "palette": [
     {
       "title": "Flight Deck: show or hide",
-      "command": "layout.toggle",
-      "args": {
-        "id": "flightdeck"
-      },
+      "command": "flightdeck.toggle",
       "group": "Flight Deck",
       "words": "fleet agents orbit map"
     }
