@@ -9,10 +9,7 @@
 
 import { View, div, svg, image, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import {
-  agents, appHome, checking, closeOverlay, focused, hc, layoutOptions, nextCommand, openOverlay, panes, props, readTextFile, run,
-  settings, setShared, shared, spaces, terminals, terminalRows,
-} from "herdr";
+import { agents, focused, hc, props, run, settings, shared, spaces, terminals, terminalRows, panes } from "herdr";
 import { createDemo } from "./demo.js";
 import {
   DEFAULT_VIEW, LAND_MS, LAUNCH_MS, PITCH_MAX, PITCH_MIN, R_RATE, TAU, ZOOM_MAX, ZOOM_MIN, add, ascent, camera, clamp01,
@@ -163,75 +160,6 @@ export function grid(n, w, h) {
   });
 }
 
-// Picture in picture: with the layout's `flightdeck_view` option set to "pip", the panel
-// block hides and a floating host block (props {role: "pip-host"}) opens Flight Deck as a
-// frameless window in the bottom-right corner. The window copy (props {pip: true}) draws its
-// own rounded frame at the `pip_opacity` option, a resize grip, and a close button.
-const PIP_KEY = "flightdeck.pip"; // the window's size, in px at zoom 1
-const PIP_HIDDEN = "flightdeck.pip.hidden"; // shared: the person closed the window
-const PIP_WINDOW = "flightdeck-pip";
-const PIP_DEFAULT = { width: 460, height: 320 };
-const PIP_MIN = { width: 300, height: 220 };
-const PIP_MAX = { width: 1600, height: 1200 };
-const PIP_MARGIN = 16;
-const PIP_BOTTOM = 28; // the status row under the work area
-const PIP_SLACK = 600; // invisible room around the window while resizing, so the pointer stays on it
-const pipMode = () => layoutOptions()?.flightdeck_view === "pip";
-const pipOpacity = () => {
-  const v = Number(layoutOptions()?.pip_opacity) / 100;
-  return v > 0 && v <= 1 ? v : 0.85;
-};
-const clampPip = (s) => ({
-  width: Math.round(Math.min(PIP_MAX.width, Math.max(PIP_MIN.width, s.width))),
-  height: Math.round(Math.min(PIP_MAX.height, Math.max(PIP_MIN.height, s.height))),
-});
-const loadPip = () => clampPip(store.get(PIP_KEY, (s) => s && Number.isFinite(s.width) && Number.isFinite(s.height), PIP_DEFAULT));
-
-// The floating host: draws nothing, opens and closes the picture-in-picture window to follow
-// the layout option and the person's close button, and answers `flightdeck.toggle`.
-class PipHost {
-  constructor(cx) {
-    this.id = null;
-    this.opening = false;
-    if (checking()) return;
-    cx.timer.every(400, () => this.sync());
-    this.sync();
-    cx.spawn(async () => {
-      for (;;) {
-        const c = await nextCommand();
-        if (c !== "toggle") continue;
-        if (pipMode()) setShared(PIP_HIDDEN, !shared(PIP_HIDDEN));
-        else run("layout.toggle", { id: "flightdeck" });
-        this.sync();
-      }
-    });
-  }
-
-  sync() {
-    const want = pipMode() && !shared(PIP_HIDDEN);
-    if (want && !this.id && !this.opening) void this.open();
-    else if (!want && this.id) { closeOverlay(this.id); this.id = null; }
-  }
-
-  // Bottom-right of the window, above the status row. The window's size comes from
-  // window.json; without it, Herdr centers the window.
-  async open() {
-    this.opening = true;
-    let at;
-    try {
-      const b = JSON.parse((await readTextFile(`${appHome()}/window.json`)) ?? "null")?.bounds;
-      const z = Number(settings()?.zoom) || 1;
-      const s = loadPip();
-      if (Array.isArray(b) && b[2] > 0 && b[3] > 0) {
-        at = { x: Math.max(0, b[2] - (s.width + PIP_MARGIN) * z), y: Math.max(0, b[3] - (s.height + PIP_MARGIN + PIP_BOTTOM) * z) };
-      }
-    } catch {}
-    this.opening = false;
-    if (!pipMode() || shared(PIP_HIDDEN) || this.id) return;
-    this.id = openOverlay({ mod: "flightdeck", props: { pip: true }, kind: "window", frame: "none", key: PIP_WINDOW, at });
-  }
-}
-
 // The craft and moon rings, redrawn on their own by the flight ticker so the rest of the
 // view (planets, orbits, HUD, manifest) doesn't rebuild 30 times a second.
 class CraftLayer extends View {
@@ -242,10 +170,6 @@ class CraftLayer extends View {
 
 export default class FlightDeck extends View {
   init(_props, cx) {
-    if ((props() ?? {}).role === "pip-host") { this.host = new PipHost(cx); return; }
-    this.pip = Boolean((props() ?? {}).pip);
-    this.pipSize = loadPip();
-    this.pipResize = null;
     const speedProp = Number((props() ?? {}).speed);
     this.speed = speedProp > 0 && speedProp <= 1 ? speedProp : 1;
     const t0 = Date.now();
@@ -726,43 +650,6 @@ export default class FlightDeck extends View {
   // ---- render -----------------------------------------------------------------------
 
   render() {
-    if (this.host) return div();
-    if (!this.pip) return this.deck();
-    // The picture-in-picture window: the deck in a rounded frame at the chosen opacity, with a
-    // grip in the bottom-right corner. While resizing, the window grows by PIP_SLACK of
-    // transparent room so the pointer never leaves it.
-    const { width, height } = this.pipSize;
-    const slack = this.pipResize ? PIP_SLACK : 0;
-    const zoom = () => Number(settings()?.zoom) || 1;
-    const endResize = (cx) => {
-      if (!this.pipResize) return;
-      this.pipResize = null;
-      store.set(PIP_KEY, this.pipSize);
-      cx.notify();
-    };
-    const grip = div().id("pip-grip").absolute().right(0).bottom(0).w(18).h(18).cursor_nwse_resize()
-      .on_mouse_down("left", (e, cx) => {
-        cx.stop_propagation();
-        this.pipResize = { x0: e.position.x / zoom(), y0: e.position.y / zoom(), ...this.pipSize };
-        cx.notify();
-      })
-      .child(div().absolute().right(4).bottom(4).w(8).h(8).border_r(1.5).border_b(1.5).border_color(this.pipResize ? C.accent : C.fg3));
-    return div().id("pip").relative().w(width + slack).h(height + slack)
-      .when(Boolean(this.pipResize), (el) => el.cursor_nwse_resize())
-      .on_mouse_move((e, cx) => {
-        const r = this.pipResize;
-        if (!r) return;
-        this.pipSize = clampPip({ width: r.width + e.position.x / zoom() - r.x0, height: r.height + e.position.y / zoom() - r.y0 });
-        cx.notify();
-      })
-      .on_mouse_up("left", (_e, cx) => endResize(cx))
-      .on_hover((hovered, cx) => { if (!hovered) endResize(cx); })
-      .child(div().relative().w(width).h(height).rounded(11).border(1).border_color(C.border).overflow_hidden().opacity(pipOpacity())
-        .child(this.deck())
-        .child(grip));
-  }
-
-  deck() {
     const shown = this.shown();
     const ids = new Set(shown.map((s) => s.id));
     const { crew, parents } = this.crewSnapshot();
@@ -818,10 +705,8 @@ export default class FlightDeck extends View {
     const system = !fleet ? shown[0] ?? null : null;
     const following = !this.view || this.view === this.src.focused()?.space;
     const others = this.src.spaces().filter((s) => s.id !== system?.id);
-    const stop = (_e, cx) => cx.stop_propagation(); // a press on a button never drags the PiP window
     const chip = (s) => h_flex().id(`sys-${s.id}`).h(24).px(8).gap(6).items_center().rounded(4).border(1).border_color(C.hairline).cursor_pointer()
       .hover((st) => st.bg(C.surface2).border_color(C.border))
-      .on_mouse_down("left", stop)
       .on_click((_e, cx) => this.setMode("system", s.id, cx))
       .child(div().w(6).h(6).bg(this.spaceColor(s.id)))
       .child(mono(10.5, C.fg2, 500).child(s.name.toUpperCase()))
@@ -829,7 +714,6 @@ export default class FlightDeck extends View {
     const seg = (mode, label) => h_flex().id(`mode-${mode}`).h(22).px(8).items_center().cursor_pointer()
       .when(this.mode === mode, (el) => el.bg(C.surface3))
       .hover((st) => st.bg(C.surface2))
-      .on_mouse_down("left", stop)
       .on_click((_e, cx) => this.setMode(mode, null, cx))
       .child(mono(10, this.mode === mode ? C.fg : C.fg3, 600).child(label));
     const title = fleet ? `FLEET · ${shown.length} ${shown.length === 1 ? "SYSTEM" : "SYSTEMS"}` : (system?.name ?? "NO SYSTEM").toUpperCase();
@@ -842,7 +726,6 @@ export default class FlightDeck extends View {
           .child(mono(10, C.fg3, 600).child("DEMO DATA"))))
         .when(!fleet && !following, (el) => el.child(h_flex().id("follow").h(24).px(8).items_center().rounded(4).border(1).border_color(C.accent).cursor_pointer()
           .hover((st) => st.bg(C.surface2))
-          .on_mouse_down("left", stop)
           .on_click((_e, cx) => this.setMode("system", null, cx))
           .child(mono(10.5, C.accent, 600).child("RETURN"))))
         .when(!fleet && others.length > 0 && width >= 820, (el) => el.child(div().w(1).h(16).bg(C.hairline).flex_none()).child(h_flex().gap(6).children(others.slice(0, 4).map(chip)))))
@@ -851,12 +734,7 @@ export default class FlightDeck extends View {
         .child(stat(count("blocked"), "HOLDING", C.warning))
         .child(stat(count("done") + count("idle"), "LANDED", C.success))
         .when(!this.demo, (el) => el.child(h_flex().rounded(4).border(1).border_color(C.border).overflow_hidden()
-          .child(seg("fleet", "FLEET")).child(seg("system", "SYSTEM"))))
-        .when(this.pip, (el) => el.child(h_flex().id("pip-close").w(22).h(22).items_center().justify_center().rounded(4).cursor_pointer()
-          .hover((st) => st.bg(C.surface2))
-          .on_mouse_down("left", stop)
-          .on_click(() => setShared(PIP_HIDDEN, true))
-          .child(mono(12, C.fg3, 500).child("✕")))));
+          .child(seg("fleet", "FLEET")).child(seg("system", "SYSTEM")))));
   }
 
   cockpit(vp, shown, list, tabs) {
@@ -909,7 +787,6 @@ export default class FlightDeck extends View {
       .when(Boolean(this.press), (el) => el.cursor_grabbing())
       .when(!this.press, (el) => el.cursor_grab())
       .on_mouse_down("left", (e, cx) => {
-        if (this.pip) cx.stop_propagation(); // turn the view, don't drag the window
         this.press = { x: e.position.x, y: e.position.y, yaw: this.look.yaw, pitch: this.look.pitch };
         this.dragged = false;
         cx.notify();
@@ -1188,7 +1065,6 @@ export default class FlightDeck extends View {
       .cursor_row_resize()
       .hover((st) => st.bg(C.surface2))
       .on_mouse_down("left", (e, cx) => {
-        if (this.pip) cx.stop_propagation();
         const z = Number(settings()?.zoom) || 1;
         this.resizing = { y0: e.position.y / z, h0: this.consoleH(this.size.height) };
         cx.notify();
@@ -1233,8 +1109,7 @@ export default class FlightDeck extends View {
           .child(a.status === "working" && since ? `T+${clock((this.now ?? this.clock()) - since)}` : "--:--"));
     };
     const draw = (r) => (r.kind === "space" ? spaceHead(r) : r.kind === "worktree" ? wtHead(r) : row(r));
-    return v_flex().id("manifest").h(h).flex_none().bg(C.surface).border_t(1).border_color(C.hairline).overflow_hidden()
-      .when(this.pip, (el) => el.on_mouse_down("left", (_e, cx) => cx.stop_propagation()))
+    return v_flex().h(h).flex_none().bg(C.surface).border_t(1).border_color(C.hairline).overflow_hidden()
       .child(header)
       .when(!collapsed, (el) => el.child(v_flex().id("manifest-rows").flex_1().min_h(0).overflow_y_scrollbar()
         .children(this.rows.map(draw))
